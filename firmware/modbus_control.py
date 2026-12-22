@@ -2,6 +2,7 @@ from pymodbus.client import ModbusSerialClient
 from pymodbus.exceptions import ModbusIOException, ModbusException
 import getpass
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -49,7 +50,10 @@ OTA_URL_LEN_REG, OTA_URL_MAX = 570, 160
 OTA_MD5_REG = 660             # 16 Register = 32 Hex-Zeichen, alles 0 = keine Pruefung
 CMD_OTA_START = 50
 CMD_OTA_ABORT = 51
-OTA_DEFAULT_URL = "https://github.com/duchieuvn/stefan/releases/latest/download/slave.bin"
+# ".../releases/latest" = neuestes ota-firmware-*.bin von firmware/release.sh (siehe resolve_ota_url)
+OTA_DEFAULT_URL = "https://github.com/duchieuvn/stefan/releases/latest"
+OTA_LATEST_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/releases/latest(?:/download/[^/]+)?/?$")
+OTA_ASSET_NAME = re.compile(r"^ota-firmware-\d{6}-\d{4}\.bin$")
 OTA_NODE_TIMEOUT = 300        # s pro Slave (WLAN + Download + Flashen)
 OTA_NO_START_TIMEOUT = 10     # s: so lange darf der Status nach CMD 50 auf 0 bleiben
 OTA_REBOOT_TIMEOUT = 40       # s: Wartezeit auf den Neustart nach erfolgreichem Update
@@ -511,6 +515,25 @@ def pack_bytes(data):
     """2 Bytes pro Register, High-Byte zuerst (wie PAYLOAD_DATA_BASE)."""
     return [(data[i] << 8) | (data[i + 1] if i + 1 < len(data) else 0) for i in range(0, len(data), 2)]
 
+def resolve_ota_url(url):
+    """url unveraendert, bei ".../releases/latest" die Download-URL des ota-firmware-*.bin im neuesten Release."""
+    m = OTA_LATEST_URL.match(url)
+    if not m:
+        return url
+    api = f"https://api.github.com/repos/{m[1]}/{m[2]}/releases/latest"
+    request = urllib.request.Request(api, headers={"User-Agent": "stefan-ota",
+                                                   "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            release = json.load(response)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Neuestes Release nicht abrufbar ({api}): {e}") from None
+    for asset in release.get("assets", []):
+        if OTA_ASSET_NAME.match(asset.get("name", "")):
+            return asset["browser_download_url"]
+    raise ValueError(f"Neuestes Release {release.get('tag_name', '?')} hat kein ota-firmware-*.bin "
+                     f"(mit firmware/release.sh veroeffentlichen oder URL angeben).")
+
 def fetch_md5(url):
     """Laedt url hier herunter (TLS geprueft, Redirects werden verfolgt); gibt (MD5-Hex, Groesse) zurueck."""
     request = urllib.request.Request(url, headers={"User-Agent": "stefan-ota"})
@@ -640,7 +663,13 @@ def ota_update(slave_ids):
     if wifi is None:
         return
     ssid, password = wifi
-    url_text = input(f"Firmware-URL (https, .ino.bin) [{OTA_DEFAULT_URL}]: ").strip() or OTA_DEFAULT_URL
+    url_text = input(f"Firmware-URL (https, .bin; .../releases/latest = neuestes Release) [{OTA_DEFAULT_URL}]: ").strip() or OTA_DEFAULT_URL
+    try:
+        url_text = resolve_ota_url(url_text)
+    except ValueError as e:
+        print(e)
+        return
+    print(f"Firmware: {url_text}")
     if not url_text.startswith("http") or len(url_text.encode()) > OTA_URL_MAX:
         print(f"Ungueltige URL (http(s)://..., max. {OTA_URL_MAX} Zeichen).")
         return
@@ -712,8 +741,7 @@ def publish_release(repo, tag, binary, exists):
     """Binary als Asset an das Release tag haengen (bestehendes Release: Datei ersetzen). True bei Erfolg."""
     if exists:
         return run_tool(["gh", "release", "upload", tag, binary, "--repo", repo, "--clobber"])
-    # --latest=false: sonst wird dieses Release zum "latest" und releases/latest/download/slave.bin
-    # (Standard-URL des Backends) liefe ins Leere
+    # --latest=false: "latest" bleibt das Release von firmware/release.sh (Standard-URL des Backends)
     return run_tool(["gh", "release", "create", tag, binary, "--repo", repo, "--title", tag,
                      "--notes", "Firmware (OTA)", "--latest=false"])
 

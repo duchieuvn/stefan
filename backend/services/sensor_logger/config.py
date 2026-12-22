@@ -99,6 +99,7 @@ PRINT_LINK_LINE = env["PRINT_LINK_LINE"] == "true"
 
 # Firmware update (OTA, see ota_update.py). Optional keys: an older .env still works.
 OTA_PORT = env.get("OTA_PORT", PORT)
-# One app image ("Export Compiled Binary") for all nodes; each node keeps its ID in NVS
-OTA_URL = env.get("OTA_URL", "https://github.com/duchieuvn/stefan/releases/latest/download/slave.bin")
+# One app image for all nodes; each node keeps its ID in NVS. ".../releases/latest" means
+# the newest ota-firmware-*.bin published by firmware/release.sh (see ota_update.resolve_url)
+OTA_URL = env.get("OTA_URL", "https://github.com/duchieuvn/stefan/releases/latest")
 OTA_NODE_TIMEOUT_S = float(env.get("OTA_NODE_TIMEOUT_S", "300"))
