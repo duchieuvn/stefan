@@ -48,19 +48,37 @@ class RTIConfig:
     outer_link_mode: str = "exclude"  # one of OUTER_LINK_MODES
     outer_link_factor: float = 0.3
 
-    container_w_m: float = 2.390
-    container_h_m: float = 4.020
-    node_pos_m: dict[int, tuple[float, float]] = field(default_factory=lambda: {
-        1: (2.390, 1.075),
-        2: (2.390, 2.205),
-        3: (2.390, 3.335),
-        4: (0.000, 3.335),
-        5: (0.000, 2.205),
-        6: (0.000, 1.075),
-        7: (1.180, 1.300),
-        8: (1.245, 2.720),
-    })
+    # container_w_m: float = 2.390
+    # container_h_m: float = 4.020
 
+    # node_pos_m: dict[int, tuple[float, float]] = field(default_factory=lambda: {
+    #     1: (2.390, 1.075),
+    #     2: (2.390, 2.205),
+    #     3: (2.390, 3.335),
+    #     4: (0.000, 3.335),
+    #     5: (0.000, 2.205),
+    #     6: (0.000, 1.075),
+    #     7: (1.180, 1.300),
+    #     8: (1.245, 2.720),
+    # })
+
+
+    container_w_m: float = 2.4
+    container_h_m: float = 8.4
+
+    node_pos_m: dict[int, tuple[float, float]] = field(default_factory=lambda: {
+        1: (2.07, 7.77),
+        2: (2.07, 6.07),
+        3: (2.06, 4.07),
+        4: (1.86, 2.12),
+        5: (1.81, 0.17),
+        6: (0.51, 0.20),
+        7: (0.48, 2.69),
+        8: (0.49, 4.07),
+        9: (0.41, 6.07),
+        10: (0.39, 8.07),
+    })
+    
     def __post_init__(self) -> None:
         if self.weight_mode not in WEIGHT_MODES:
             raise ValueError(f"Unbekannter weight_mode: {self.weight_mode}")

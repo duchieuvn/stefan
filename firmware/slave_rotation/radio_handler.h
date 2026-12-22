@@ -558,7 +558,9 @@ inline void initRadio() {
 // Im loop() aufrufen. allowModeSwitch = false z. B. während eines OTA-Updates.
 inline void radioTask(bool allowModeSwitch = true) {
   if (allowModeSwitch && (_radioWant != _radioMode || !_radioReady) && _cwState == CW_IDLE &&
-      (int32_t)(millis() - _radioRetryAtMs) >= 0) {
+      (_radioReady || (int32_t)(millis() - _radioRetryAtMs) >= 0)) {
+    // Die Retry-Wartezeit gilt nur nach einem fehlgeschlagenen Start. Ohne _radioReady-Abfrage
+    // wird _radioRetryAtMs = 0 nach ~24,86 Tagen Laufzeit als Zukunft gewertet -> nie mehr umgeschaltet.
     radioSetMode(_radioWant);
   }
 
