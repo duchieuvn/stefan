@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import json
+import re
 import sys
 import time
 import urllib.request
@@ -79,6 +81,33 @@ class NodeError(Exception):
 
 # --- Firmware file ----------------------------------------------------------------
 
+# firmware/release.sh publishes ota-firmware-ddmmyy-HHMM.bin and marks that release latest.
+# GitHub has no fixed URL for a dated file, so a ".../releases/latest" URL (also the older
+# ".../releases/latest/download/<file>") is turned into the latest release's ota-firmware-*.bin.
+LATEST_RELEASE_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/releases/latest(?:/download/[^/]+)?/?$")
+OTA_ASSET_NAME = re.compile(r"^ota-firmware-\d{6}-\d{4}\.bin$")
+
+
+def resolve_url(url: str) -> str:
+    """Return url, or for a GitHub ".../releases/latest" URL the download URL of its OTA image."""
+    match = LATEST_RELEASE_URL.match(url)
+    if not match:
+        return url
+    api = f"https://api.github.com/repos/{match[1]}/{match[2]}/releases/latest"
+    request = urllib.request.Request(api, headers={"User-Agent": "stefan-ota",
+                                                   "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            release = json.load(response)
+    except (OSError, ValueError) as error:   # URLError/HTTPError are OSErrors
+        raise NodeError(f"could not look up the latest release ({api}): {error}") from None
+    for asset in release.get("assets", []):
+        if OTA_ASSET_NAME.match(asset.get("name", "")):
+            return asset["browser_download_url"]
+    raise NodeError(f"latest release {release.get('tag_name', '?')} has no ota-firmware-*.bin; "
+                    f"publish one with firmware/release.sh or pass --url")
+
+
 def fetch_md5(url: str) -> tuple[str, int]:
     """Download url (TLS verified, redirects followed); return its MD5 hex and size."""
     request = urllib.request.Request(url, headers={"User-Agent": "stefan-ota"})
@@ -93,8 +122,8 @@ def fetch_md5(url: str) -> tuple[str, int]:
     except OSError as error:   # URLError/HTTPError are OSErrors
         raise NodeError(f"could not download {url}: {error}") from None
     if first != bytes([APP_IMAGE_MAGIC]) or size > MAX_APP_SIZE:
-        raise NodeError(f"{url} is not an ESP32 app image ({size} bytes); upload slave.ino.bin, "
-                        f"not the merged or bootloader .bin")
+        raise NodeError(f"{url} is not an ESP32 app image ({size} bytes); use the OTA image "
+                        f"(ota-firmware-*.bin), not the merged or bootloader .bin")
     return md5.hexdigest(), size
 
 
@@ -218,7 +247,10 @@ def update_node(client, sid: int, ssid: bytes, password: bytes, url: str, md5: s
 def run(ctx: ServiceContext, ssid: str = "", password: str = "", nodes: list[int] | None = None,
         url: str | None = None, md5_check: bool = True) -> None:
     nodes = list(nodes or NODES)
-    url = url or OTA_URL
+    try:
+        url = resolve_url(url or OTA_URL)
+    except NodeError as error:
+        raise SystemExit(str(error)) from None
     ssid_bytes, pass_bytes = ssid.encode(), password.encode()
     if not ssid_bytes:
         raise SystemExit("No WiFi SSID given")

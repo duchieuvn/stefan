@@ -17,8 +17,14 @@ from config import *
 # =========================
 # SQLite helpers
 # =========================
-MEASUREMENT_TABLE = "measurement"
-ROUNDS_TABLE = "rounds"
+MEASUREMENT_TABLE = "lora_measurement"
+ROUNDS_TABLE = "lora_rounds"
+SETTING_TABLE = "lora_setting"
+
+SETTING_COLUMNS = (
+    "freq_mhz", "tx_power", "sf", "bw_khz", "cr_denom", "lora_applied",
+    "port", "baudrate", "measure_interval_s",
+)
 
 
 def connect_db(db_path: str, timeout_s: float = 30.0) -> sqlite3.Connection:
@@ -51,26 +57,30 @@ def init_db(db_path: str) -> None:
             sender_id INTEGER,
             receiver_id INTEGER,
 
-            marker INTEGER,
-            payload_len INTEGER,
-            payload_text TEXT,
-
-            trigger_ms REAL,
-            rx_wait_ms REAL,
-            e2e_ms REAL,
-
             ok_match INTEGER,
 
-            rx_id INTEGER,
             node_timestamp INTEGER,
 
             rssi REAL,
-            snr REAL,
+            snr REAL
+        );
+    """)
 
-            bme_wait_ms REAL,
-            bme_temp REAL,
-            bme_hum REAL,
-            bme_press REAL
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS {quote_ident(SETTING_TABLE)} (
+            setting_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+
+            freq_mhz REAL,
+            tx_power INTEGER,
+            sf INTEGER,
+            bw_khz INTEGER,
+            cr_denom INTEGER,
+            lora_applied INTEGER,
+
+            port TEXT,
+            baudrate INTEGER,
+            measure_interval_s REAL
         );
     """)
 
@@ -83,25 +93,12 @@ def init_db(db_path: str) -> None:
             duration_s REAL,
 
             nodes_csv TEXT,
-            payload_len INTEGER,
-            payload_text TEXT,
 
             ok_links INTEGER,
             total_links INTEGER,
             timeouts INTEGER,
 
-            freq_mhz REAL,
-            tx_power INTEGER,
-            sf INTEGER,
-            bw_khz INTEGER,
-            cr_denom INTEGER,
-            lora_applied INTEGER,
-
-            port TEXT,
-            baudrate INTEGER,
-            measure_interval_s REAL,
-
-            notes TEXT
+            setting_id INTEGER REFERENCES {quote_ident(SETTING_TABLE)}(setting_id)
         );
     """)
 
@@ -114,20 +111,34 @@ def store_measurement(cur: sqlite3.Cursor, row: Dict[str, Any]) -> None:
         INSERT INTO {quote_ident(MEASUREMENT_TABLE)} (
             pc_ts,
             round_id, sender_id, receiver_id,
-            marker, payload_len, payload_text,
-            trigger_ms, rx_wait_ms, e2e_ms,
-            ok_match, rx_id, node_timestamp, rssi, snr,
-            bme_wait_ms, bme_temp, bme_hum, bme_press
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ok_match, node_timestamp, rssi, snr
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
     """, (
         row.get("pc_ts"),
         row.get("round_id"), row.get("sender_id"), row.get("receiver_id"),
-        row.get("marker"), row.get("payload_len"), row.get("payload_text"),
-        row.get("trigger_ms"), row.get("rx_wait_ms"), row.get("e2e_ms"),
-        row.get("ok_match"), row.get("rx_id"), row.get("node_timestamp"),
+        row.get("ok_match"), row.get("node_timestamp"),
         row.get("rssi"), row.get("snr"),
-        row.get("bme_wait_ms"), row.get("bme_temp"), row.get("bme_hum"), row.get("bme_press"),
     ))
+
+
+def get_or_create_setting(cur: sqlite3.Cursor, values: Dict[str, Any]) -> int:
+    """Return the id of the latest setting row equal to `values`, or insert a new one."""
+    params = tuple(values.get(c) for c in SETTING_COLUMNS)
+    match = " AND ".join(f"{c} IS ?" for c in SETTING_COLUMNS)
+    row = cur.execute(
+        f"SELECT setting_id FROM {quote_ident(SETTING_TABLE)} WHERE {match} "
+        "ORDER BY setting_id DESC LIMIT 1;",
+        params,
+    ).fetchone()
+    if row:
+        return int(row[0])
+
+    cur.execute(
+        f"INSERT INTO {quote_ident(SETTING_TABLE)} (created_at, {', '.join(SETTING_COLUMNS)}) "
+        f"VALUES (?, {', '.join('?' * len(SETTING_COLUMNS))});",
+        (now_iso(), *params),
+    )
+    return int(cur.lastrowid)
 
 
 def store_round(cur: sqlite3.Cursor, info: Dict[str, Any]) -> None:
@@ -137,28 +148,20 @@ def store_round(cur: sqlite3.Cursor, info: Dict[str, Any]) -> None:
             pc_start, pc_end, duration_s,
 
             nodes_csv,
-            payload_len, payload_text,
 
             ok_links, total_links, timeouts,
 
-            freq_mhz, tx_power, sf, bw_khz, cr_denom, lora_applied,
-
-            port, baudrate, measure_interval_s, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            setting_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
     """, (
         info.get("round_id"),
         info.get("pc_start"), info.get("pc_end"), info.get("duration_s"),
 
         info.get("nodes_csv"),
-        info.get("payload_len"), info.get("payload_text"),
 
         info.get("ok_links"), info.get("total_links"), info.get("timeouts"),
 
-        info.get("freq_mhz"), info.get("tx_power"), info.get("sf"),
-        info.get("bw_khz"), info.get("cr_denom"), info.get("lora_applied"),
-
-        info.get("port"), info.get("baudrate"), info.get("measure_interval_s"),
-        info.get("notes"),
+        info.get("setting_id"),
     ))
 
 
@@ -500,7 +503,7 @@ def send_led_cmd(client, sid: int, on: bool) -> None:
 # =========================
 # Measurement loop
 # =========================
-def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[str, Any],
+def one_round(client, conn: sqlite3.Connection, round_id: int, setting_id: int,
               ctx: ServiceContext) -> Optional[Dict[str, Any]]:
     """
     Eine Messrunde; gibt die gespeicherten Rundendaten zurück, oder None, wenn ctx
@@ -521,11 +524,9 @@ def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[st
         log("")
         log(f"========== ROUND {round_id} START ==========")
 
-    payload_len = None
     for sid in NODES:
         try:
-            plen, _ = write_payload(client, sid, PAYLOAD_TEXT)
-            payload_len = plen
+            write_payload(client, sid, PAYLOAD_TEXT)
         except Exception as e:
             log(f"[Node {sid}] payload write failed: {e}")
 
@@ -564,8 +565,6 @@ def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[st
             t_send0 = time.perf_counter()
             send_tx_cmd(client, sender_id)
             t_send_done = time.perf_counter()
-
-            trigger_ms = (t_send_done - t_send0) * 1000.0
         except Exception as e:
             log(f"[TX Node {sender_id}] TX failed: {e}")
             try:
@@ -602,9 +601,6 @@ def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[st
 
             t_match_or_timeout = time.perf_counter()
 
-            rx_wait_ms = (t_match_or_timeout - t_send_done) * 1000.0
-            e2e_ms = (t_match_or_timeout - t_send0) * 1000.0
-
             id_match = (rx is not None and int(rx.get("rx_id", -1)) == int(sender_id))
             ts_match = (rx is not None and int(rx.get("node_timestamp", -1)) == int(tx_timestamp))
             ok_match = 1 if (id_match and ts_match) else 0
@@ -626,8 +622,6 @@ def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[st
                     f"{status} {sender_id}->{receiver_id} | "
                     f"RSSI={rssi_txt} dBm | "
                     f"SNR={snr_txt} dB | "
-                    f"rx_wait={rx_wait_ms:.1f} ms | "
-                    f"e2e={e2e_ms:.1f} ms | "
                 )
 
             row = {
@@ -636,18 +630,8 @@ def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[st
                 "sender_id": sender_id,
                 "receiver_id": receiver_id,
 
-                # marker-Feld bleibt erhalten, enthält jetzt aber den gesendeten TX-Timestamp
-                "marker": tx_timestamp,
-                "payload_len": payload_len,
-                "payload_text": PAYLOAD_TEXT,
-
-                "trigger_ms": trigger_ms,
-                "rx_wait_ms": rx_wait_ms,
-                "e2e_ms": e2e_ms,
-
                 "ok_match": ok_match,
 
-                "rx_id": (rx.get("rx_id") if rx else None),
                 "node_timestamp": (rx.get("node_timestamp") if rx else None),
 
                 "rssi": (rx.get("rssi") if rx else None),
@@ -687,24 +671,12 @@ def one_round(client, conn: sqlite3.Connection, round_id: int, lora_cfg: Dict[st
         "duration_s": duration_s,
 
         "nodes_csv": nodes_csv,
-        "payload_len": payload_len,
-        "payload_text": PAYLOAD_TEXT,
 
         "ok_links": ok_links,
         "total_links": total_links,
         "timeouts": timeouts,
 
-        "freq_mhz": lora_cfg.get("freq_mhz"),
-        "tx_power": lora_cfg.get("tx_power"),
-        "sf": lora_cfg.get("sf"),
-        "bw_khz": lora_cfg.get("bw_khz"),
-        "cr_denom": lora_cfg.get("cr_denom"),
-        "lora_applied": lora_cfg.get("lora_applied", 0),
-
-        "port": PORT,
-        "baudrate": BAUDRATE,
-        "measure_interval_s": MEASURE_INTERVAL_S,
-        "notes": "",
+        "setting_id": setting_id,
     }
 
     try:
@@ -753,7 +725,7 @@ def run(ctx: ServiceContext, lora: str = "ask") -> None:
     try:
         cur = conn.cursor()
         try:
-            row = cur.execute("SELECT MAX(round_id) FROM rounds;").fetchone()
+            row = cur.execute(f"SELECT MAX(round_id) FROM {ROUNDS_TABLE};").fetchone()
             next_round = int(row[0] or 0) + 1
         except Exception:
             next_round = 1
@@ -764,6 +736,19 @@ def run(ctx: ServiceContext, lora: str = "ask") -> None:
             lora_cfg = read_lora_config_or_defaults(client)
         ctx.report(lora=lora_summary(lora_cfg))
 
+        setting_id = get_or_create_setting(cur, {
+            "freq_mhz": lora_cfg.get("freq_mhz"),
+            "tx_power": lora_cfg.get("tx_power"),
+            "sf": lora_cfg.get("sf"),
+            "bw_khz": lora_cfg.get("bw_khz"),
+            "cr_denom": lora_cfg.get("cr_denom"),
+            "lora_applied": lora_cfg.get("lora_applied", 0),
+            "port": PORT,
+            "baudrate": BAUDRATE,
+            "measure_interval_s": MEASURE_INTERVAL_S,
+        })
+        safe_commit(conn)
+
         print("\n=== Start measurement loop ===")
         print("Stop with Ctrl+C\n")
 
@@ -771,7 +756,7 @@ def run(ctx: ServiceContext, lora: str = "ask") -> None:
             t0 = time.perf_counter()
             started = datetime.now()
             ctx.report(activity=f"round {next_round} running")
-            info = one_round(client, conn, next_round, lora_cfg, ctx)
+            info = one_round(client, conn, next_round, setting_id, ctx)
             if info is None:
                 break
             ctx.report(

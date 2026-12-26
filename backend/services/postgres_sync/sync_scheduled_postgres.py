@@ -3,10 +3,11 @@
 
 Source/target pairs are named profiles configured in .env next to this file:
 
-    <SOURCE>_SQLITE_PATH          e.g. MAIN_SQLITE_PATH
+    <SOURCE>_SQLITE_PATH          e.g. REDUCED_SQLITE_PATH; relative to backend/. MAIN_SQLITE_PATH
+                                  defaults to the sensor database in backend/data_path.env
     <SOURCE>_<CONNECTION>_DSN     e.g. MAIN_TAILSCALE_DSN, REDUCED_LOCAL_DSN
 
-Rows are copied incrementally by key (rounds.round_id, measurement.id) in
+Rows are copied incrementally by key (lora_rounds.round_id, lora_measurement.id) in
 batches of BATCH_SIZE; existing rows are skipped (ON CONFLICT DO NOTHING).
 """
 
@@ -26,6 +27,7 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "manager"))  # for service_runtime
+import db_path
 from service_runtime import ServiceContext
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
@@ -44,17 +46,9 @@ POSTGRES_STATEMENT_TIMEOUT_MS = 120_000
 POSTGRES_LOCK_TIMEOUT_MS = 30_000
 
 # Column name -> PostgreSQL type. The column order is also the copy order.
-ROUNDS_SCHEMA = {
-    "round_id": "BIGINT PRIMARY KEY",
-    "pc_start": "TEXT",
-    "pc_end": "TEXT",
-    "duration_s": "DOUBLE PRECISION",
-    "nodes_csv": "TEXT",
-    "payload_len": "BIGINT",
-    "payload_text": "TEXT",
-    "ok_links": "BIGINT",
-    "total_links": "BIGINT",
-    "timeouts": "BIGINT",
+SETTING_SCHEMA = {
+    "setting_id": "BIGINT PRIMARY KEY",
+    "created_at": "TEXT NOT NULL",
     "freq_mhz": "DOUBLE PRECISION",
     "tx_power": "BIGINT",
     "sf": "BIGINT",
@@ -64,36 +58,35 @@ ROUNDS_SCHEMA = {
     "port": "TEXT",
     "baudrate": "BIGINT",
     "measure_interval_s": "DOUBLE PRECISION",
-    "notes": "TEXT",
+}
+ROUNDS_SCHEMA = {
+    "round_id": "BIGINT PRIMARY KEY",
+    "pc_start": "TEXT",
+    "pc_end": "TEXT",
+    "duration_s": "DOUBLE PRECISION",
+    "nodes_csv": "TEXT",
+    "ok_links": "BIGINT",
+    "total_links": "BIGINT",
+    "timeouts": "BIGINT",
+    "setting_id": "BIGINT REFERENCES lora_setting(setting_id)",
 }
 MEASUREMENT_SCHEMA = {
     "id": "BIGINT PRIMARY KEY",
     "pc_ts": "TEXT NOT NULL",
-    "round_id": "BIGINT REFERENCES rounds(round_id)",
+    "round_id": "BIGINT REFERENCES lora_rounds(round_id)",
     "sender_id": "BIGINT",
     "receiver_id": "BIGINT",
-    "marker": "BIGINT",
-    "payload_len": "BIGINT",
-    "payload_text": "TEXT",
-    "trigger_ms": "DOUBLE PRECISION",
-    "rx_wait_ms": "DOUBLE PRECISION",
-    "e2e_ms": "DOUBLE PRECISION",
     "ok_match": "BIGINT",
-    "rx_id": "BIGINT",
     "node_timestamp": "BIGINT",
     "rssi": "DOUBLE PRECISION",
     "snr": "DOUBLE PRECISION",
-    "bme_wait_ms": "DOUBLE PRECISION",
-    "bme_temp": "DOUBLE PRECISION",
-    "bme_hum": "DOUBLE PRECISION",
-    "bme_press": "DOUBLE PRECISION",
 }
 
 # (max round_id, max measurement id); the same query works on SQLite and PostgreSQL.
 Position = tuple[int, int]
 POSITION_SQL = (
-    "SELECT (SELECT COALESCE(MAX(round_id), 0) FROM rounds), "
-    "(SELECT COALESCE(MAX(id), 0) FROM measurement)"
+    "SELECT (SELECT COALESCE(MAX(round_id), 0) FROM lora_rounds), "
+    "(SELECT COALESCE(MAX(id), 0) FROM lora_measurement)"
 )
 
 
@@ -155,13 +148,15 @@ def create_database(dsn: str) -> None:
 def create_postgres_schema(pg: psycopg2.extensions.connection) -> None:
     """Create the destination tables when running against an empty database."""
     with pg, pg.cursor() as cursor:
-        for table, schema in (("rounds", ROUNDS_SCHEMA), ("measurement", MEASUREMENT_SCHEMA)):
+        for table, schema in (
+            ("lora_setting", SETTING_SCHEMA), ("lora_rounds", ROUNDS_SCHEMA), ("lora_measurement", MEASUREMENT_SCHEMA),
+        ):
             columns = ", ".join(f"{name} {type_}" for name, type_ in schema.items())
             cursor.execute(f"CREATE TABLE IF NOT EXISTS {table} ({columns})")
-        cursor.execute("CREATE INDEX IF NOT EXISTS measurement_round_id_idx ON measurement(round_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS lora_measurement_round_id_idx ON lora_measurement(round_id)")
         # Covering index for the RTI app's time-range aggregates (index-only scans).
         cursor.execute(
-            "CREATE INDEX IF NOT EXISTS measurement_pc_ts_idx ON measurement(pc_ts) "
+            "CREATE INDEX IF NOT EXISTS lora_measurement_pc_ts_idx ON lora_measurement(pc_ts) "
             "INCLUDE (sender_id, receiver_id, ok_match, rssi, round_id)"
         )
 
@@ -212,14 +207,19 @@ def copy_batch(
 
 
 def sync_batch(src: sqlite3.Connection, pg: psycopg2.extensions.connection) -> Position:
-    """Copy the next batch of rounds, then of measurements whose round already
+    """Copy new settings, then the next batch of rounds, then of measurements whose round already
     exists in PostgreSQL. Returns the new PostgreSQL position."""
     round_id, measurement_id = postgres_position(pg)
-    copy_batch(src, pg, "rounds", tuple(ROUNDS_SCHEMA), "round_id > ? ORDER BY round_id", (round_id,))
+    # Settings are few; copy the ones the rounds below may reference.
+    with pg.cursor() as cursor:
+        cursor.execute("SELECT COALESCE(MAX(setting_id), 0) FROM lora_setting")
+        setting_id = int(cursor.fetchone()[0])
+    copy_batch(src, pg, "lora_setting", tuple(SETTING_SCHEMA), "setting_id > ? ORDER BY setting_id", (setting_id,))
+    copy_batch(src, pg, "lora_rounds", tuple(ROUNDS_SCHEMA), "round_id > ? ORDER BY round_id", (round_id,))
 
     round_id, _ = postgres_position(pg)
     copy_batch(
-        src, pg, "measurement", tuple(MEASUREMENT_SCHEMA),
+        src, pg, "lora_measurement", tuple(MEASUREMENT_SCHEMA),
         "id > ? AND (round_id IS NULL OR round_id <= ?) ORDER BY id",
         (measurement_id, round_id),
     )
@@ -270,7 +270,15 @@ def run_scheduled_sync(sqlite_path: Path, dsn: str, ctx: ServiceContext) -> bool
 
 def profile(source: str, connection: str) -> tuple[Path, str]:
     """SQLite path and PostgreSQL DSN of a source/connection profile from .env."""
-    sqlite_path = Path(require_env(f"{source.upper()}_SQLITE_PATH")).expanduser()
+    # Relative paths are relative to backend/. The main source defaults to the sensor
+    # database from backend/data_path.env (asked on the first run).
+    configured = os.environ.get(f"{source.upper()}_SQLITE_PATH")
+    if configured:
+        sqlite_path = db_path.resolve(configured)
+    elif source == "main":
+        sqlite_path = db_path.sqlite_path()
+    else:
+        sqlite_path = db_path.resolve(require_env(f"{source.upper()}_SQLITE_PATH"))
     dsn = require_env(f"{source.upper()}_{connection.upper()}_DSN")
     log(f"Sync configuration: source={source}, connection={connection}, sqlite_path={sqlite_path}")
     return sqlite_path, dsn
